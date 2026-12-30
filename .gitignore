@@ -1,0 +1,3 @@
+# Firmware belongs to the manufacturer and is never published here
+*.bin
+__pycache__/
