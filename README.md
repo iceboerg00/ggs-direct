@@ -10,7 +10,7 @@ Home Assistant instead of the manufacturer's cloud. It works together with the H
 [cobragt2000/spider_farmer_bridge](https://github.com/cobragt2000/spider_farmer_bridge), which runs unmodified.
 
 > **Unofficial and at your own risk.** Not affiliated with Spider Farmer. Changing the firmware can break the
-> controller and may void the warranty. So far this was tested on a single controller, and not yet on a real plug.
+> controller and may void the warranty. So far this was tested on a single controller and a single plug.
 
 ## What you need
 
@@ -92,9 +92,9 @@ uv run ggs_direct.py install --plug
 `uv run ggs_direct.py restore --plug` puts the official firmware back. **Never open the plug while it is in a wall socket,**
 its electronics may carry mains voltage.
 
-**Not tested on a real plug yet.** This was checked in the firmware files instead: the code that reads the server address,
-starts the connection and installs an update is the same in the plug's 1.13 and the controller's 3.23, and so are the
-certificates. The patch changes the same three places. For `192.168.1.10` these are 87 bytes, and the SHA-256 of the result is
+**Tested on one plug** on 31 December 2026: `install` works. `restore --plug` was not tried. In the firmware files, the code
+that reads the server address, starts the connection and installs an update is the same in the plug's 1.13 and the
+controller's 3.23, and so are the certificates. The patch changes the same three places. For `192.168.1.10` these are 87 bytes, and the SHA-256 of the result is
 `b01112c62d399705408aae0bd5fcf4ee4f7692fa958fb669f70cd5c39063102f`. The official file has
 `fd8599fefdb9e517a2145a976042a5345ce1ac1326413da53df290aa13157b48`.
 
@@ -122,7 +122,7 @@ what the original does.
 
 ## What was tested
 
-All of this on one controller with hardware 2.4 and firmware 3.23, on 29 December 2026.
+All of this on one controller (for the plug see [above](#s-station-plug)) with hardware 2.4 and firmware 3.23, on 29 December 2026.
 
 | | |
 |---|---|

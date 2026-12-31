@@ -47,7 +47,7 @@ class Product:
     sha256: str
     mqtt_config: int     # esp_mqtt_client_config_t in RAM, its initial values are part of the image
     hardware: tuple[str, ...]  # the image is made for these
-    tested: tuple[str, ...]    # and was tried on these
+    tested: tuple[str, ...]    # and was tried on these, empty if that was not recorded
     file: str
     path: str            # under which the device fetches the file
 
@@ -474,9 +474,8 @@ async def install(image: bytes, what: str, host: str, wanted: str | None, any_ve
     problem = version_problem(status, product)
     if problem and not any_version:
         raise ToolError(problem)
-    if not str(status.get("hwver")).startswith(product.tested or "-"):
-        print(f"  Note: only hardware {', '.join(product.tested)} was tested so far." if product.tested else
-              f"  Note: this was not tested on a real {product.noun} yet.")
+    if product.tested and not str(status.get("hwver")).startswith(product.tested):
+        print(f"  Note: only hardware {', '.join(product.tested)} was tested so far.")
     if product is PLUG:
         print("  Unplug whatever is connected to the plug. Its socket may switch during the restart.")
     print(f"\nReady to install {what}\n  on {name}  {device.address}")
