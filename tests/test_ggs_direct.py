@@ -26,7 +26,17 @@ from ggs_ble.protocol import Reassembler, build_frames
 
 FOLDER = Path(os.environ.get("GGS_OFFICIAL") or Path(tool.__file__).parent)
 OFFICIAL = FOLDER / tool.CONTROLLER.file
-needs_file = unittest.skipUnless(all((FOLDER / p.file).exists() for p in tool.PRODUCTS), "official firmware files not present")
+needs_file = unittest.skipUnless(OFFICIAL.exists(), "official firmware file not present")
+PRESENT = [p for p in tool.PRODUCTS if (FOLDER / p.file).exists()]
+FOR_192_168_1_10 = {
+    "controller": "82653b0d7d69c4e6e9afac003b66a6359592ba54dc1b37d7473d423a79d8db5a",
+    "plug": "b01112c62d399705408aae0bd5fcf4ee4f7692fa958fb669f70cd5c39063102f",
+    "ac5": "da8da5994b8d368e9bbfa018ed4f951462f6209a1bf0d1bcf2397ceb900245ca",
+    "ac10": "537f5e773a5cc5ee7be073e9f8f6e6c193747765583b3fe08144c4056f32b234",
+    "light": "4a910b9b183a547d46fcb1db758e20b258060f6268cf8da3dc9086a81b505d22",
+    "pro": "12ceabbb5f33c8d262f5c81bead2dfd1284966b6c58e20e4f915de92fe7f7de9",
+    "pro-v3": "63245bef3b9d174c7e5f3a3b1ae7fa697e2171c16e17cbd218ed0514583d2ffd",
+}
 
 
 def quiet(call, *args, **kw):
@@ -85,31 +95,28 @@ class Firmware(unittest.TestCase):
         with self.assertRaises(tool.ToolError):
             tool.patch(bytes(image), "192.168.1.10")
 
-    @needs_file
     def test_same_input_gives_the_same_file(self):
-        image = tool.patch(OFFICIAL.read_bytes(), "192.168.1.10")
-        self.assertEqual(hashlib.sha256(image).hexdigest(),
-                         "82653b0d7d69c4e6e9afac003b66a6359592ba54dc1b37d7473d423a79d8db5a")
+        for product in PRESENT:
+            with self.subTest(product.key):
+                image = tool.patch((FOLDER / product.file).read_bytes(), "192.168.1.10", product=product)
+                self.assertEqual(hashlib.sha256(image).hexdigest(), FOR_192_168_1_10[product.key])
 
     @needs_file
-    def test_plug(self):
-        plug = (FOLDER / tool.PLUG.file).read_bytes()
-        image = tool.patch(plug, "192.168.1.10", product=tool.PLUG)
-        self.assertEqual(hashlib.sha256(image).hexdigest(), "b01112c62d399705408aae0bd5fcf4ee4f7692fa958fb669f70cd5c39063102f")
-        for product, other in ((tool.PLUG, OFFICIAL.read_bytes()), (tool.CONTROLLER, plug)):
-            with self.assertRaises(tool.ToolError):  # never the firmware of the other device
-                tool.patch(other, "192.168.1.10", product=product)
+    def test_never_the_firmware_of_another_device(self):
+        image = OFFICIAL.read_bytes()
+        for product in tool.PRODUCTS[1:]:
+            with self.assertRaises(tool.ToolError):
+                tool.patch(image, "192.168.1.10", product=product)
 
-    @needs_file
     def test_only_the_documented_places_change(self):
-        for product in tool.PRODUCTS:
+        for product in PRESENT:
             old = (FOLDER / product.file).read_bytes()
             new = tool.patch(old, "192.168.168.168", 65535, product)
             self.assertEqual((len(old), len(new)), (product.size, product.size))
             self.assertIn(b"mqtts://192.168.168.168:65535\0", new)
             self.assertNotIn(tool.DEFAULT_URI, new)
             allowed = set()
-            for text in (tool.DEFAULT_URI, tool.SPARE_TEXT):
+            for text in (tool.DEFAULT_URI, product.spare):
                 allowed.update(range(old.index(text), old.index(text) + len(text)))
             allowed.update(range(len(old) - 33, len(old)))  # checksum and SHA-256
             rest = [i for i, (a, b) in enumerate(zip(old, new)) if a != b and i not in allowed]
@@ -120,9 +127,8 @@ class Firmware(unittest.TestCase):
         new = tool.patch(OFFICIAL.read_bytes(), "homeassistant.local")
         self.assertIn(b"mqtts://homeassistant.local:8000\0", new)
 
-    @needs_file
     def test_checksum_and_hash_are_valid(self):
-        for product in tool.PRODUCTS:
+        for product in PRESENT:
             new = tool.patch((FOLDER / product.file).read_bytes(), "homeassistant.local", product=product)
             checksum, pos = 0xEF, 24
             for _ in range(new[1]):
@@ -154,9 +160,9 @@ class Server(unittest.TestCase):
 class FakeController:
     """Behaves like the real one: decrypts, answers, fetches the file, restarts."""
 
-    name, pcode, hardware = "SF-GGS-CB", 1004, "2.4"
-
-    def __init__(self, version="3.23", fetches=True, refuses=False, breaks=0, forgets=0):
+    def __init__(self, version=None, fetches=True, refuses=False, breaks=0, forgets=0, product=tool.CONTROLLER):
+        self.name, self.pcode, version = product.model, product.pcode, version or product.version
+        self.hardware = f"{product.hardware[0]}-V1.5" if product.hardware else "2.4"
         self.version, self.fetches, self.refuses, self.breaks = version, fetches, refuses, breaks
         self.forgets, self.busy = forgets, 0
         self.address, self.booted, self.installed, self.commands = "AA:BB", time.monotonic() - 1000, None, []
@@ -195,13 +201,6 @@ class FakeController:
             self.installed, self.booted = image, time.monotonic()
 
 
-class FakePlug(FakeController):
-    name, pcode, hardware = "SF-GGS-PS1", 1007, "EU-240-V1.5"
-
-    def __init__(self, version="1.13", **options):
-        super().__init__(version, **options)
-
-
 def fake_bleak(*devices):
     class Client:
         def __init__(self, device):
@@ -235,9 +234,12 @@ class Install(unittest.TestCase):
         real_sleep = asyncio.sleep
         with fake_bleak(*devices), mock.patch("builtins.input", side_effect=list(answers)), \
                 mock.patch.object(tool.asyncio, "sleep", lambda s: real_sleep(min(s, 0.02))):
-            return quiet(asyncio.run, tool.install(self.image, "test", "127.0.0.1", options.get("wanted"),
-                                                   options.get("any_version", False),
-                                                   options.get("product", tool.CONTROLLER)))[1]
+            async def run():
+                target = await tool.choose(options.get("wanted"), options.get("model"))
+                tool.refuse_wrong_device(target, options.get("any_version", False))
+                await tool.install(self.image, "test", "127.0.0.1", target)
+
+            return quiet(asyncio.run, run())[1]
 
     def test_complete_run(self):
         device = FakeController()
@@ -315,55 +317,86 @@ class Install(unittest.TestCase):
             self.install(first, second, answers=("",))
         self.assertEqual(first.commands, [])
 
-    def test_plug_complete_run(self):
-        plug, controller = FakePlug(), FakeController()
+    def test_every_device_gets_its_own_firmware(self):
+        """The whole command, only the network and Home Assistant are replaced."""
+        real_sleep = asyncio.sleep
+        for product in PRESENT:
+            with self.subTest(product.key):
+                device = FakeController(product=product)
+                with fake_bleak(device), mock.patch("builtins.input", side_effect=["yes"]), \
+                        mock.patch.object(tool, "load_official", lambda _path, _ask, p: (FOLDER / p.file).read_bytes()), \
+                        mock.patch.object(tool, "check_home_assistant", return_value=None), \
+                        mock.patch.object(tool, "local_ip", return_value="127.0.0.1"), \
+                        mock.patch.object(tool.asyncio, "sleep", lambda s: real_sleep(min(s, 0.02))):
+                    code, output = quiet(tool.main, ["install", "--ha", "192.168.1.10"])
+                self.assertEqual(code, 0, output)
+                self.assertEqual(hashlib.sha256(device.installed).hexdigest(), FOR_192_168_1_10[product.key])
+                self.assertIn("Tested on" if product.tested else "NOT TESTED", output)
+
+    def test_wrong_hardware_or_version_is_stopped(self):
+        for product, hardware, version, any_version in (
+                (tool.PLUG, "S-ZC5", None, True), (tool.AC5, "S-ZC10", None, True), (tool.AC10, "S-ZC5", None, True),
+                (tool.PLUG, None, "1.12", False), (tool.LIGHT, None, "1.5", False),
+                (tool.PRO, None, "4.0", True), (tool.PRO, None, "2.21", False), (tool.PRO_V3, None, "3.2", False)):
+            device = FakeController(version, product=product)
+            device.hardware = hardware or device.hardware
+            with self.assertRaisesRegex(tool.ToolError, hardware or version):
+                self.install(device, answers=(), any_version=any_version)
+            self.assertNotIn("ota", device.commands)
+
+    def test_any_version(self):
+        device = FakeController("1.12", product=tool.PLUG)
+        self.install(device, any_version=True)
+        self.assertEqual(device.installed, self.image)
+
+    def test_the_two_pros_are_told_apart(self):
+        for version, product in (("2.22", tool.PRO), ("V2.17", tool.PRO), ("3.3", tool.PRO_V3), ("3.2", tool.PRO_V3)):
+            self.assertIs(tool.product_for("SF-GGS-ICB", {"ver": version}), product)
+
+    def test_model_limits_the_choice(self):
+        plug, controller = FakeController(product=tool.PLUG), FakeController()
         controller.address = "CC:DD"
-        output = self.install(controller, plug, product=tool.PLUG)  # no question which one, only plugs count
+        self.install(controller, plug, model=tool.PLUG)
         self.assertEqual((plug.installed, controller.commands), (self.image, []))
-        self.assertIn("Unplug whatever is connected", output)
-        self.assertIn("the plug restarted with the new firmware", output)
-
-    def test_a_plug_never_gets_the_controller_firmware(self):
-        plug = FakePlug()
-        with self.assertRaisesRegex(tool.ToolError, "No controller found"):
-            self.install(plug, answers=())
-        self.assertEqual(plug.commands, [])
-
-    def test_plug_with_unknown_hardware_or_version_is_stopped(self):
-        for change, message in (({"hardware": "S-ZC5"}, "S-ZC5"), ({"version": "1.12"}, "1.12")):
-            plug = FakePlug()
-            vars(plug).update(change)
-            with self.assertRaisesRegex(tool.ToolError, message):
-                self.install(plug, answers=(), product=tool.PLUG)
-            self.assertNotIn("ota", plug.commands)
 
     def test_names(self):
-        for name, product in (("SF-GGS-CB", tool.CONTROLLER), ("SF-GGS-PS1", tool.PLUG), ("SF-GGS-PS1-1A2B", tool.PLUG),
-                              ("SF-GGS-PS10", None), ("SF-GGS-PS5", None), ("", None)):
-            self.assertIs(tool.product_of(name), product, name)
+        for name, model in (("SF-GGS-CB", "SF-GGS-CB"), ("SF-GGS-PS1", "SF-GGS-PS1"), ("SF-GGS-PS1-1A2B", "SF-GGS-PS1"),
+                            ("SF-GGS-PS10", "SF-GGS-PS10"), ("SF-GGS-PS5", "SF-GGS-PS5"), ("SF-GGS-LC", "SF-GGS-LC"),
+                            ("SF-GGS-ICB", "SF-GGS-ICB"), ("SF-SmartG12", None), ("", None)):
+            self.assertEqual({p.model for p in tool.products_of(name)}, {model} - {None}, name)
 
-    def test_check_shows_a_plug(self):
-        for version, expected in (("1.13", "Add --plug"), ("1.9", "update it with the phone app")):
-            with fake_bleak(FakePlug(version)):
+    def test_check_goes_on_after_an_unreadable_device(self):
+        silent, plug = FakeController(product=tool.AC5), FakeController(product=tool.PLUG)
+        silent.address, silent.answer = "CC:DD", lambda _message: {}  # nothing usable
+        real_wait = asyncio.wait_for
+        with fake_bleak(silent, plug), mock.patch.object(tool.asyncio, "wait_for", lambda f, t: real_wait(f, 0.1)):
+            code, output = quiet(tool.main, ["check"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("did not answer", output)
+        self.assertIn("Ready", output)
+
+    def test_check(self):
+        for version, expected in ((None, "Ready"), ("1.9", "update it with the phone app")):
+            with fake_bleak(FakeController(version, product=tool.PLUG)):
                 self.assertIn(expected, quiet(tool.main, ["check"])[1])
 
     def test_other_devices_are_ignored(self):
         other = FakeController()
         other.name = "Headphones"
-        with self.assertRaisesRegex(tool.ToolError, "No controller found"):
+        with self.assertRaisesRegex(tool.ToolError, "No device found"):
             self.install(other, answers=())
 
 
 class CommandLine(unittest.TestCase):
     def test_install_needs_home_assistant(self):
-        with mock.patch.object(tool, "load_official", return_value=b"x"), \
+        device = FakeController()
+        with fake_bleak(device), mock.patch.object(tool, "load_official", return_value=b"x"), \
                 mock.patch.object(tool, "patch", return_value=b"y"), \
-                mock.patch.object(tool, "check_home_assistant", return_value="Nothing answers"), \
-                mock.patch.object(tool, "install") as install:
+                mock.patch.object(tool, "check_home_assistant", return_value="Nothing answers"):
             code, output = quiet(tool.main, ["install", "--ha", "192.168.1.10"])
         self.assertEqual(code, 1)
         self.assertIn("Nothing answers", output)
-        install.assert_not_called()
+        self.assertNotIn("ota", device.commands)
 
     def test_no_download_without_consent(self):
         with mock.patch.object(tool.Path, "exists", return_value=False), \

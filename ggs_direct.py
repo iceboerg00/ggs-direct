@@ -2,25 +2,26 @@
 # requires-python = ">=3.10"
 # dependencies = ["bleak>=0.22"]
 # ///
-"""Connect a Spider Farmer GGS controller (SF-GGS-CB) or S-Station plug (SF-GGS-PS1) straight to Home Assistant.
+"""Connect Spider Farmer GGS devices straight to Home Assistant: controllers, power strips, the plug and SE lights.
 
     uv run ggs_direct.py install     patch the official firmware and install it over Bluetooth
     uv run ggs_direct.py check       show the devices in range, changes nothing
     uv run ggs_direct.py build       only write the patched file, to inspect or compare it
     uv run ggs_direct.py restore     put the unmodified official firmware back
 
-Add --plug to install, build or restore for the S-Station plug.
-
+The tool recognises the device over Bluetooth and takes the firmware that belongs to it.
 The patch is made on your computer from the manufacturer's own file. See README.md.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import hashlib
 import http.server
 import ipaddress
 import json
+import operator
 import re
 import socket
 import ssl
@@ -35,10 +36,17 @@ from pathlib import Path
 from ggs_ble.protocol import NOTIFY_UUID, WRITE_UUID, Reassembler, build_frames
 
 
+# Source paths the firmware only prints in an internal error message. Their space holds CERT_NAME.
+SPARE_S3 = b"D:/Project/GGS/ESP-COMMON/components/common_cmd_console/cmd_ethernet.c\0"
+SPARE_P4 = b"/builds/idf/crosstool-NG/.build/riscv32-esp-elf/src/newlib/newlib/libc/stdlib/gdtoa-gethex.c\0"
+SOCKETS = "Unplug whatever is connected to it. The sockets may switch during the restart."
+
+
 @dataclass(frozen=True)
 class Product:
     """What differs between the devices. Everything else in their firmware that matters here is the same code."""
 
+    key: str             # for --model
     noun: str            # in messages
     model: str           # start of the Bluetooth name
     pcode: int           # selects the key of the Bluetooth messages
@@ -46,26 +54,56 @@ class Product:
     size: int
     sha256: str
     mqtt_config: int     # esp_mqtt_client_config_t in RAM, its initial values are part of the image
-    hardware: tuple[str, ...]  # the image is made for these
-    tested: tuple[str, ...]    # and was tried on these, empty if that was not recorded
     file: str
-    path: str            # under which the device fetches the file
+    hardware: tuple[str, ...] = ()  # the image is made for these, empty if that is not known
+    tested: str = ""     # on which real device
+    before: str = ""     # what to know before installing
+    spare: bytes = SPARE_S3
 
     @property
     def url(self) -> str:
         return "http://mz-iot.oss-accelerate.aliyuncs.com/SF-FIRMWARE/" + self.file
 
+    @property
+    def path(self) -> str:
+        """Under which the device fetches the file."""
+        return f"/{self.model.rpartition('-')[2]}{self.version.replace('.', '')}.bin".lower()
+
 
 CONTROLLER = Product(
-    noun="controller", model="SF-GGS-CB", pcode=1004, version="3.23", size=2222240,
+    key="controller", noun="controller", model="SF-GGS-CB", pcode=1004, version="3.23", size=2222240,
     sha256="85debac6096bf406fb27b3b898955b5b2a38fad448f3125257f80e09246fce31",
-    mqtt_config=0x3FCAB120, hardware=(), tested=("2.4",), file="SF-GGS-CB-3.23-0-2-1.bin", path="/cb323.bin")
+    mqtt_config=0x3FCAB120, file="SF-GGS-CB-3.23-0-2-1.bin", tested="one controller with hardware 2.4")
 PLUG = Product(
-    noun="plug", model="SF-GGS-PS1", pcode=1007, version="1.13", size=1844320,
+    key="plug", noun="S-Station plug", model="SF-GGS-PS1", pcode=1007, version="1.13", size=1844320,
     sha256="fd8599fefdb9e517a2145a976042a5345ce1ac1326413da53df290aa13157b48",
-    mqtt_config=0x3FC9CA70, hardware=("EU-240", "US-240", "US-110"), tested=(), file="SF-GGS-PS1-1.13-0-1-2.bin",
-    path="/ps113.bin")
-PRODUCTS = (CONTROLLER, PLUG)
+    mqtt_config=0x3FC9CA70, file="SF-GGS-PS1-1.13-0-1-2.bin", hardware=("EU-240", "US-240", "US-110"),
+    tested="one plug", before=SOCKETS)
+AC5 = Product(
+    key="ac5", noun="AC5 power strip", model="SF-GGS-PS5", pcode=1002, version="3.23", size=1662464,
+    sha256="4bad5b08d2ffcda9992863d488f0e4a79350997c421ba56eeeba6e7b92df1f30",
+    mqtt_config=0x3FCA1118, file="SF-GGS-PS5-3.23-0-1-2.bin", hardware=("S-ZC5",), before=SOCKETS)
+AC10 = Product(
+    key="ac10", noun="AC10 power strip", model="SF-GGS-PS10", pcode=1003, version="3.23", size=1662720,
+    sha256="99a3c197c720544b0169b80b8a78dd811113d900c0614fc8d6d36ab4fdda3ad5",
+    mqtt_config=0x3FCA1118, file="SF-GGS-PS10-3.23-0-1-2.bin", hardware=("S-ZC10",), before=SOCKETS)
+LIGHT = Product(
+    key="light", noun="SE light", model="SF-GGS-LC", pcode=1005, version="1.7", size=1609296,
+    sha256="51b5b10068cb845fe96c708b3c811a83ed3b4ff9b2369769733061b1885d85fa",
+    mqtt_config=0x3FCA1420, file="SF-GGS-LC-1.7-0-1-2.bin", hardware=("S-TG-A",),
+    before="The light may go off or change its brightness during the restart.")
+PRO_BEFORE = "The Home Assistant integration does not support the Pro yet: it connects, but no entities appear."
+# Two hardware generations with the same Bluetooth name. The first digit of the version tells them apart, and each
+# refuses the firmware of the other because the project name in the file differs.
+PRO = Product(
+    key="pro", noun="Pro controller", model="SF-GGS-ICB", pcode=1008, version="2.22", size=5023616,
+    sha256="c33f724d946a165ae9bf2431cf64a4cc17750361a7004c189bbd6c73370042be",
+    mqtt_config=0x4FF187B0, file="SF-GGS-ICB-2.22.bin", before=PRO_BEFORE, spare=SPARE_P4)
+PRO_V3 = Product(
+    key="pro-v3", noun="Pro controller", model="SF-GGS-ICB", pcode=1008, version="3.3", size=5098416,
+    sha256="929772a23bdb82dae30ca7a2fb946fe74889047a99d475cb45e1c0999d36fab7",
+    mqtt_config=0x4FF5A2D0, file="SF-GGS-ICB-3.3.bin", before=PRO_BEFORE, spare=SPARE_P4)
+PRODUCTS = (CONTROLLER, PLUG, AC5, AC10, LIGHT, PRO, PRO_V3)
 
 DEFAULT_HOST = "homeassistant.local"
 ATTEMPTS = 6
@@ -74,8 +112,6 @@ WEB_PORT = 8123  # Home Assistant's web page, not the integration
 
 DEFAULT_URI = b"mqtts://sf.mqtt.spider-farmer.com\0"
 CERT_NAME = b"sf.mqtt.spider-farmer.com\0"
-# A source path the firmware only prints in an internal error message. Its space holds CERT_NAME.
-SPARE_TEXT = b"D:/Project/GGS/ESP-COMMON/components/common_cmd_console/cmd_ethernet.c\0"
 
 
 class ToolError(Exception):
@@ -159,7 +195,7 @@ def patch(image: bytes, address: str, port: int = 8000, product: Product = CONTR
         return data.index(text)
 
     uri = server_uri(address, port)
-    uri_at, spare_at, config = only(DEFAULT_URI), only(SPARE_TEXT), to_file(product.mqtt_config)
+    uri_at, spare_at, config = only(DEFAULT_URI), only(product.spare), to_file(product.mqtt_config)
     words = struct.unpack_from("<17I", data, config)
     if words[4] != 8883 or words[10] or words[12]:
         raise ToolError("Unexpected MQTT configuration.")
@@ -170,8 +206,7 @@ def patch(image: bytes, address: str, port: int = 8000, product: Product = CONTR
 
     checksum = 0xEF
     for _, offset, size in segments:
-        for value in data[offset:offset + size]:
-            checksum ^= value
+        checksum = functools.reduce(operator.xor, data[offset:offset + size], checksum)
     end = (pos + 16) & ~15
     if data[23] != 1 or len(data) != end + 32:
         raise ToolError("Unexpected image size.")
@@ -304,18 +339,18 @@ class FileServer:
 # --------------------------------------------------------------------------- Bluetooth
 
 
-def product_of(name: str) -> Product | None:
-    """The AC10 power strip is called SF-GGS-PS10, so a digit after the model means another device."""
-    return next((p for p in PRODUCTS if name.startswith(p.model) and not name[len(p.model):][:1].isdigit()), None)
+def products_of(name: str) -> tuple[Product, ...]:
+    """The products with this Bluetooth name. A digit after the model means another one: PS10 is not a PS1."""
+    return tuple(p for p in PRODUCTS if name.startswith(p.model) and not name[len(p.model):][:1].isdigit())
 
 
-async def scan(seconds: float = 8.0, products: tuple[Product, ...] = PRODUCTS) -> list[tuple]:
-    """Devices in range as (device, name, signal), strongest first."""
+async def scan(seconds: float = 8.0) -> list[tuple]:
+    """Known devices in range as (device, name, signal), strongest first."""
     from bleak import BleakScanner
 
     found = await BleakScanner.discover(timeout=seconds, return_adv=True)
     named = [(device, adv.local_name or device.name or "", adv.rssi) for device, adv in found.values()]
-    return sorted((x for x in named if product_of(x[1]) in products), key=lambda x: -x[2])
+    return sorted((x for x in named if products_of(x[1])), key=lambda x: -x[2])
 
 
 class Connection:
@@ -364,7 +399,8 @@ class Connection:
         try:
             answer = await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError:
-            raise ToolError(f"The {self.product.noun} did not answer. Close the phone app and try again.") from None
+            raise ToolError(f"The {self.product.noun} did not answer. Close the phone app and try again. "
+                            "If its firmware is old, update it with the app first.") from None
         if answer.get("code") != 200:
             raise ToolError(f"The {self.product.noun} refused '{method}': {answer.get('code')} {answer.get('msg', '')}")
         return answer
@@ -373,36 +409,90 @@ class Connection:
         return ((await self.request("getSysSta")).get("data") or {}).get("sys") or {}
 
 
-async def choose(ask_text, wanted: str | None = None, products: tuple[Product, ...] = PRODUCTS):
-    noun = products[0].noun if len(products) == 1 else "device"
-    print(f"Looking for {noun}s over Bluetooth ...")
-    found = await scan(products=products)
-    if wanted:
-        found = [x for x in found if x[0].address.upper() == wanted.upper()]
+@dataclass
+class Target:
+    """A device that was chosen and has told its version."""
+
+    device: object
+    name: str
+    product: Product
+    status: dict
+    read_at: float
+
+
+async def find(wanted: str | None, model: Product | None) -> list[tuple]:
+    print("Looking for devices over Bluetooth ...")
+    found = [x for x in await scan() if (not wanted or x[0].address.upper() == wanted.upper())
+             and (not model or products_of(x[1])[0].model == model.model)]
     if not found:
-        raise ToolError(f"No {noun} found. Move closer and close the phone app, only one connection is possible.")
-    for number, (device, name, signal) in enumerate(found, 1):
-        print(f"  {number}. {name}  {device.address}  signal {signal} dBm")
-    if len(found) == 1:
-        return found[0]
-    answer = ask_text(f"More than one {noun} is in range. Number of YOUR {noun}: ").strip()
-    if not answer.isdigit() or not 1 <= int(answer) <= len(found):
-        raise ToolError(f"Stopped, no {noun} chosen.")
-    return found[int(answer) - 1]
+        raise ToolError(f"No {model.noun if model else 'device'} found. Move closer and close the phone app, only one "
+                        "connection is possible.")
+    return found
 
 
-def version_problem(status: dict, product: Product) -> str | None:
-    if str(status.get("ver", "")) == product.version:
-        return None
-    return (f"The {product.noun} runs {status.get('ver', 'an unknown version')}, this tool is made for {product.version}. "
-            f"If yours is older, update it with the phone app first.")
+async def look_at(device, name: str) -> Target:
+    async with Connection(device, products_of(name)[0]) as connection:
+        status, read_at = await connection.status(), time.monotonic()
+    print(f"  firmware {status.get('ver', '?')}, hardware {status.get('hwver', '?')}")
+    return Target(device, name, product_for(name, status), status, read_at)
+
+
+async def choose(wanted: str | None = None, model: Product | None = None) -> Target:
+    found, number = await find(wanted, model), "1"
+    for line, (device, name, signal) in enumerate(found, 1):
+        print(f"  {line}. {products_of(name)[0].noun}  {name}  {device.address}  signal {signal} dBm")
+    if len(found) > 1:
+        number = input("More than one device is in range. Number of YOUR device: ").strip()
+        if not number.isdigit() or not 1 <= int(number) <= len(found):
+            raise ToolError("Stopped, no device chosen.")
+    return await look_at(*found[int(number) - 1][:2])
+
+
+async def check(wanted: str | None = None, model: Product | None = None) -> None:
+    for device, name, signal in await find(wanted, model):
+        print(f"\n{products_of(name)[0].noun}  {name}  {device.address}  signal {signal} dBm")
+        try:
+            target = await look_at(device, name)
+        except Exception as error:  # noqa: BLE001 - it may belong to a neighbour, go on with the next one
+            print(f"  not readable: {error or type(error).__name__}")
+            continue
+        problem = hardware_problem(target.status, target.product) or version_problem(target.status, target.product)
+        print(f"  {problem or 'Ready for this tool.'}")
+
+
+def major(version: object) -> str:
+    return str(version).lstrip("vV").partition(".")[0]
+
+
+def product_for(name: str, status: dict) -> Product:
+    """Only the Pro has two: same name, but the first digit of the version differs."""
+    candidates = products_of(name)
+    return next((p for p in candidates if major(p.version) == major(status.get("ver", ""))), candidates[0])
 
 
 def hardware_problem(status: dict, product: Product) -> str | None:
     hardware = str(status.get("hwver", "unknown"))
     if not product.hardware or hardware.startswith(product.hardware):
         return None
-    return f"The {product.noun} reports hardware {hardware}, but the firmware is made for {', '.join(product.hardware)}."
+    return (f"The {product.noun} reports hardware {hardware}, but the firmware is made for "
+            f"{', '.join(product.hardware)}.")
+
+
+def version_problem(status: dict, product: Product) -> str | None:
+    if str(status.get("ver", "")) == product.version:
+        return None
+    return (f"The {product.noun} runs {status.get('ver', 'an unknown version')}, this tool is made for "
+            f"{product.version}. If yours is older, update it with the phone app first.")
+
+
+def refuse_wrong_device(target: Target, any_version: bool) -> None:
+    status, product = target.status, target.product
+    # Of the two Pros, the version also tells which one it is. There it can only be ignored after the first digit.
+    known = len(products_of(target.name)) == 1 or major(status.get("ver", "")) == major(product.version)
+    ignore = any_version and known
+    problem = hardware_problem(status, product) or (None if ignore else version_problem(status, product))
+    if problem:
+        raise ToolError(problem)
 
 
 async def send(device, image: bytes, host: str, product: Product, first_wait: float, stall: float = 30.0) -> bool | None:
@@ -440,7 +530,7 @@ async def restarted(address: str, product: Product, uptime: int, read_at: float,
     while time.monotonic() < end:
         await asyncio.sleep(3)
         try:
-            for device, _name, _signal in await scan(5, (product,)):
+            for device, _name, _signal in await scan(5):
                 if device.address == address:
                     async with Connection(device, product) as controller:
                         status = await controller.status()
@@ -462,23 +552,13 @@ def ask_yes(question: str) -> bool:
     return input(f"{question} Type yes: ").strip().lower() == "yes"
 
 
-async def install(image: bytes, what: str, host: str, wanted: str | None, any_version: bool,
-                  product: Product = CONTROLLER) -> None:
-    device, name, _signal = await choose(input, wanted, (product,))
-    async with Connection(device, product) as controller:
-        status, read_at = await controller.status(), time.monotonic()
-    print(f"  firmware {status.get('ver', '?')}, hardware {status.get('hwver', '?')}")
-    problem = hardware_problem(status, product)
-    if problem:
-        raise ToolError(problem)
-    problem = version_problem(status, product)
-    if problem and not any_version:
-        raise ToolError(problem)
-    if product.tested and not str(status.get("hwver")).startswith(product.tested):
-        print(f"  Note: only hardware {', '.join(product.tested)} was tested so far.")
-    if product is PLUG:
-        print("  Unplug whatever is connected to the plug. Its socket may switch during the restart.")
-    print(f"\nReady to install {what}\n  on {name}  {device.address}")
+async def install(image: bytes, what: str, host: str, target: Target) -> None:
+    device, product, status = target.device, target.product, target.status
+    print(f"\nReady to install {what}\n  on {product.noun} {target.name}  {device.address}")
+    print(f"  Tested on {product.tested} so far." if product.tested else
+          f"  NOT TESTED on a real {product.noun} yet. Only the firmware files were compared, you would be the first.")
+    if product.before:
+        print(f"  {product.before}")
     if not ask_yes("Install it now?"):
         raise ToolError("Stopped, nothing was changed.")
     print(f"Keep the {product.noun} powered on.")
@@ -495,82 +575,86 @@ async def install(image: bytes, what: str, host: str, wanted: str | None, any_ve
             await asyncio.sleep(2)
             continue
         print("Waiting for the restart ...")
-        result = await restarted(device.address, product, int(status.get("upTime", 0)), read_at)
+        result = await restarted(device.address, product, int(status.get("upTime", 0)), target.read_at)
         if result:
             print(f"Done, the {product.noun} restarted with the new firmware.")
             return
         if result is None:
-            raise ToolError(f"The {product.noun} does not answer over Bluetooth. Look at its display, then run 'check'.")
+            raise ToolError(f"The {product.noun} does not answer over Bluetooth. Look whether it is running, "
+                            "then run 'check'.")
     raise ToolError(f"The transfer broke off every time. The {product.noun} keeps its current firmware.\n"
                     "While it cannot log in to its current server, it restarts its WiFi about every 40 seconds.\n"
                     "If you block the manufacturer's cloud, allow it during the installation. See README.md.")
 
 
-async def check(wanted: str | None) -> None:
-    device, name, _signal = await choose(input, wanted)
-    product = product_of(name)
-    async with Connection(device, product) as controller:
-        status = await controller.status()
-    print(f"  firmware {status.get('ver', '?')}, hardware {status.get('hwver', '?')}")
-    problem = hardware_problem(status, product) or version_problem(status, product)
-    print("  " + (problem or "Ready for this tool." + (" Add --plug to install." if product is PLUG else "")))
+def patched(args: argparse.Namespace, product: Product, address: str) -> bytes:
+    official = load_official(args.firmware, ask_yes, product)
+    image = patch(official, address, args.port, product)
+    different = sum(a != b for a, b in zip(official, image))
+    print(f"Patched for {address}:{args.port}, {different} of {len(image)} bytes differ:")
+    for offset, length in changes(official, image):
+        print(f"  0x{offset:06x}  {length} bytes")
+    print(f"  SHA-256 {hashlib.sha256(image).hexdigest()}")
+    return image
 
 
 def arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("install", "check", "build", "restore"))
-    parser.add_argument("--ha", metavar="ADDRESS", help=f"Home Assistant, a .local name or IP address (usually {DEFAULT_HOST})")
+    parser.add_argument("--ha", metavar="ADDRESS",
+                        help=f"Home Assistant, a .local name or IP address (usually {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=8000, help="port of the integration (default 8000)")
     parser.add_argument("--firmware", metavar="FILE", help="official firmware file, if you already have it")
-    parser.add_argument("--plug", action="store_true", help="the S-Station plug instead of the controller")
+    parser.add_argument("--model", choices=[p.key for p in PRODUCTS],
+                        help="for 'build', otherwise the controller. The other commands recognise the device")
+    parser.add_argument("--plug", dest="model", action="store_const", const=PLUG.key, help=argparse.SUPPRESS)
     parser.add_argument("--output", metavar="FILE", default="ggs-direct.bin", help="target file of 'build'")
-    parser.add_argument("--controller", "--bluetooth", metavar="ADDRESS", help="Bluetooth address, if several are in range")
+    parser.add_argument("--controller", "--bluetooth", metavar="ADDRESS",
+                        help="Bluetooth address, if several are in range")
     parser.add_argument("--host-ip", metavar="IP", help="address of this computer, if it is detected wrongly")
     parser.add_argument("--any-version", action="store_true", help="allow a device that runs another version")
     return parser.parse_args(argv)
 
 
-def run(args: argparse.Namespace) -> None:
-    if args.command == "check":
-        asyncio.run(check(args.controller))
-        return
-
-    product = PLUG if args.plug else CONTROLLER
-    if args.command == "restore":
-        image = load_official(args.firmware, ask_yes, product)
-        print(f"This puts the unmodified firmware back. The {product.noun} then talks to the manufacturer's cloud again.")
-        host = args.host_ip or local_ip("192.0.2.1")
-        asyncio.run(install(image, f"the official firmware {product.version}", host, args.controller, args.any_version,
-                            product))
-        return
-
-    address = read_address(args.ha or input(f"Address of Home Assistant (Enter for {DEFAULT_HOST}): "), args.port)
-    official = load_official(args.firmware, ask_yes, product)
-    image = patch(official, address, args.port, product)
-    areas = changes(official, image)
-    print(f"Patched for {address}:{args.port}, {sum(a != b for a, b in zip(official, image))} of {len(image)} bytes differ:")
-    for offset, length in areas:
-        print(f"  0x{offset:06x}  {length} bytes")
-    print(f"  SHA-256 {hashlib.sha256(image).hexdigest()}")
-
+async def run(args: argparse.Namespace) -> None:
+    # One event loop for everything, because Bluetooth devices belong to the loop that found them.
+    model = next((p for p in PRODUCTS if p.key == args.model), None)
     if args.command == "build":
+        address = read_address(args.ha or input(f"Address of Home Assistant (Enter for {DEFAULT_HOST}): "), args.port)
+        image = patched(args, model or CONTROLLER, address)
         Path(args.output).write_bytes(image)
         print(f"Written: {args.output}")
         return
 
+    if args.command == "check":
+        await check(args.controller, model)
+        return
+
+    target = await choose(args.controller, model)
+    product = target.product
+    refuse_wrong_device(target, args.any_version)
+
+    if args.command == "restore":
+        image = load_official(args.firmware, ask_yes, product)
+        print("This puts the unmodified firmware back. The device then talks to the manufacturer's cloud again.")
+        await install(image, f"the official firmware {product.version}", args.host_ip or local_ip("192.0.2.1"), target)
+        return
+
+    address = read_address(args.ha or input(f"Address of Home Assistant (Enter for {DEFAULT_HOST}): "), args.port)
+    image = patched(args, product, address)
     problem = check_home_assistant(address, args.port)
     if problem:
         raise ToolError(f"{problem}\nInstall and set up the Home Assistant integration first.")
     print("Home Assistant answers with the right certificate.")
-    asyncio.run(install(image, f"firmware {product.version} for Home Assistant at {address}:{args.port}",
-                        args.host_ip or local_ip(address), args.controller, args.any_version, product))
+    await install(image, f"firmware {product.version} for Home Assistant at {address}:{args.port}",
+                  args.host_ip or local_ip(address), target)
     print(f"Now look in Home Assistant, the {product.noun} should appear there within a minute.")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = arguments(argv)
     try:
-        run(args)
+        asyncio.run(run(args))
     except ToolError as error:
         print(f"\n{error}", file=sys.stderr)
         return 1
