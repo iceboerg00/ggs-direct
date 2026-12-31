@@ -1,14 +1,16 @@
 # GGS Direct
 
-Connects a **Spider Farmer GGS controller (SF-GGS-CB)** straight to Home Assistant, without a man-in-the-middle
-proxy, DNS tricks or opening the case.
+Connects a **Spider Farmer GGS controller (SF-GGS-CB)** or an **S-Station plug (SF-GGS-PS1)** straight to Home
+Assistant, without a man-in-the-middle proxy, DNS tricks or opening the case.
+
+This page describes the controller. The plug works the same way, see [S-Station plug](#s-station-plug) for the differences.
 
 The controller keeps its original firmware, display and phone app. Only the server it connects to changes: your
 Home Assistant instead of the manufacturer's cloud. It works together with the Home Assistant integration from
 [cobragt2000/spider_farmer_bridge](https://github.com/cobragt2000/spider_farmer_bridge), which runs unmodified.
 
 > **Unofficial and at your own risk.** Not affiliated with Spider Farmer. Changing the firmware can break the
-> controller and may void the warranty. So far this was tested on a single controller.
+> controller and may void the warranty. So far this was tested on a single controller, and not yet on a real plug.
 
 ## What you need
 
@@ -74,6 +76,28 @@ If you ever set a server with `mqtt uri` on the serial console, the controller k
 file. Set it back to `mqtts://sf.mqtt.spider-farmer.com` before you use `restore`. The official firmware cannot log in to
 Home Assistant, and you would end up in the situation above.
 
+## S-Station plug
+
+The single smart plug SF-GGS-PS1 (EU-240, US-240, US-110) with firmware **1.13**. Not for the AC5 and AC10 power strips.
+
+1. **Unplug whatever is connected to the plug.** Its socket may switch during the restart.
+2. Set the plug up in the phone app, so that it is in your WiFi, and update it to 1.13 there. Then close the app.
+3. Run the same commands with `--plug`:
+
+```
+uv run ggs_direct.py check
+uv run ggs_direct.py install --plug
+```
+
+`uv run ggs_direct.py restore --plug` puts the official firmware back. **Never open the plug while it is in a wall socket,**
+its electronics may carry mains voltage.
+
+**Not tested on a real plug yet.** This was checked in the firmware files instead: the code that reads the server address,
+starts the connection and installs an update is the same in the plug's 1.13 and the controller's 3.23, and so are the
+certificates. The patch changes the same three places. For `192.168.1.10` these are 87 bytes, and the SHA-256 of the result is
+`b01112c62d399705408aae0bd5fcf4ee4f7692fa958fb669f70cd5c39063102f`. The official file has
+`fd8599fefdb9e517a2145a976042a5345ce1ac1326413da53df290aa13157b48`.
+
 ## Do not trust us, check it
 
 No firmware is offered here for download. You build it yourself from the manufacturer's file:
@@ -122,8 +146,8 @@ original firmware works, and this tool does not change it.
 uv run --with bleak python -m unittest discover -s tests
 ```
 
-They use a simulated controller. The tests that need the official firmware are skipped until `install` or `build` has
-downloaded it.
+They use a simulated controller and plug. The tests that need the official firmware are skipped until `install` or `build`
+has downloaded both files.
 
 ## License and credits
 
